@@ -21,7 +21,8 @@
 ## ⚡️ Install in 1 Line via Homebrew
 
 ```bash
-brew install --cask lytchy2024/tap/golden-gate-live
+brew tap lytchy2024/tap && brew trust lytchy2024/tap
+brew install --cask --no-quarantine lytchy2024/tap/golden-gate-live
 ```
 
 Or download **`Golden-Gate-Live-v1.0.1-macOS.zip`** directly from [**GitHub Releases**](https://github.com/Lytchy2024/golden-gate-live/releases/latest), move **`Golden Gate Live.app`** to `/Applications`, and right-click → **Open** on first launch.
