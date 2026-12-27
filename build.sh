@@ -2,7 +2,10 @@
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
-OUT_DIR="${1:-$HOME/Applications}"
+OUT_DIR="${1:-/Applications}"
+if [ ! -w "$OUT_DIR" ]; then
+    OUT_DIR="$HOME/Applications"
+fi
 APP_DIR="$OUT_DIR/Golden Gate Live.app"
 
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
@@ -29,9 +32,9 @@ cat << 'PLIST' > "$APP_DIR/Contents/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.1</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -42,15 +45,15 @@ cat << 'PLIST' > "$APP_DIR/Contents/Info.plist"
 </plist>
 PLIST
 
+FRAMEWORKS=(-framework Cocoa -framework SwiftUI -framework AVFoundation -framework CoreGraphics -framework QuartzCore -framework ServiceManagement)
+
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
     DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer" /usr/bin/swiftc -O -swift-version 5 \
-        "$SRC_DIR/main.swift" \
-        -framework Cocoa -framework AVFoundation -framework CoreGraphics -framework QuartzCore -framework ServiceManagement \
+        "$SRC_DIR/main.swift" "${FRAMEWORKS[@]}" \
         -o "$APP_DIR/Contents/MacOS/GoldenGateLive"
 else
     xcrun swiftc -O -swift-version 5 \
-        "$SRC_DIR/main.swift" \
-        -framework Cocoa -framework AVFoundation -framework CoreGraphics -framework QuartzCore -framework ServiceManagement \
+        "$SRC_DIR/main.swift" "${FRAMEWORKS[@]}" \
         -o "$APP_DIR/Contents/MacOS/GoldenGateLive"
 fi
 

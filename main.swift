@@ -1,23 +1,29 @@
 import Cocoa
+import SwiftUI
 import AVFoundation
 import CoreGraphics
 import QuartzCore
 import ServiceManagement
 
-struct GoldenGateScene {
+// MARK: - Data Models
+
+struct GoldenGateScene: Identifiable {
     let key: String
     let id: String
     let titleDE: String
     let titleEN: String
+    let shortDE: String
+    let shortEN: String
+    let symbol: String
+    let gradientColors: [Color]
     let remoteURL: String
 
     var isGerman: Bool {
         Locale.preferredLanguages.first?.hasPrefix("de") ?? false
     }
 
-    var localizedTitle: String {
-        isGerman ? titleDE : titleEN
-    }
+    var localizedTitle: String { isGerman ? titleDE : titleEN }
+    var localizedShort: String { isGerman ? shortDE : shortEN }
 
     var localSystemPath: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -80,13 +86,20 @@ struct SolarLocation {
             return SolarLocation(cityName: entry.0, flag: entry.1, latitude: entry.2, longitude: entry.3, timeZone: tz)
         }
 
-        // Fallback: derive city label & approximate longitude from system timezone
         let city = id.split(separator: "/").last?.replacingOccurrences(of: "_", with: " ") ?? id
         let tzHours = Double(tz.secondsFromGMT()) / 3600.0
         let approxLon = max(-180.0, min(180.0, tzHours * 15.0))
         let approxLat: Double = id.hasPrefix("Australia") || id.hasPrefix("America/Argentina") || id.hasPrefix("America/Sao_Paulo") ? -30.0 : 45.0
         return SolarLocation(cityName: city, flag: "🌍", latitude: approxLat, longitude: approxLon, timeZone: tz)
     }
+}
+
+struct SolarPhaseRow: Identifiable {
+    let id: Int
+    let icon: String
+    let label: String
+    let timeRange: String
+    let isCurrent: Bool
 }
 
 struct SolarSchedule {
@@ -110,7 +123,6 @@ struct SolarSchedule {
         let nowMin = Double(comps.hour ?? 0) * 60.0 + Double(comps.minute ?? 0) + Double(comps.second ?? 0) / 60.0
         let tzHours = Double(location.timeZone.secondsFromGMT(for: date)) / 3600.0
 
-        // NOAA Solar Calculator equations
         let gamma = (2.0 * Double.pi / 365.0) * (dayOfYear - 1.0)
         let eqTime = 229.18 * (
             0.000075
@@ -144,20 +156,15 @@ struct SolarSchedule {
         let key: String
         let idx: Int
         if nowMin >= dawnStart && nowMin < dayStart {
-            key = "sunset"
-            idx = 0
+            key = "sunset"; idx = 0
         } else if nowMin >= dayStart && nowMin < sunsetStart {
-            key = "day"
-            idx = 1
+            key = "day"; idx = 1
         } else if nowMin >= sunsetStart && nowMin < eveningStart {
-            key = "sunset"
-            idx = 2
+            key = "sunset"; idx = 2
         } else if nowMin >= eveningStart && nowMin < nightStart {
-            key = "evening"
-            idx = 3
+            key = "evening"; idx = 3
         } else {
-            key = "night"
-            idx = 4
+            key = "night"; idx = 4
         }
 
         return SolarSchedule(
@@ -181,22 +188,331 @@ struct SolarSchedule {
     }
 }
 
+// MARK: - Observable ViewModel & SwiftUI Control Panel
+
+final class PanelViewModel: ObservableObject {
+    let scenes: [GoldenGateScene]
+    let isDE: Bool
+
+    @Published var statusLine: String = "Aktiv"
+    @Published var isPausedState: Bool = false
+    @Published var manualPause: Bool = false
+    @Published var autoSolar: Bool = true
+    @Published var activeSceneID: String = ""
+    @Published var downloadedIDs: Set<String> = []
+    @Published var downloadingID: String? = nil
+    @Published var downloadProgress: Double = 0.0
+    @Published var speed: Float = 0.65
+    @Published var autoPause: Bool = true
+    @Published var launchAtLogin: Bool = true
+    @Published var cityFlag: String = "🇱🇺"
+    @Published var cityName: String = "Luxemburg"
+    @Published var sunSummary: String = ""
+    @Published var phases: [SolarPhaseRow] = []
+    @Published var showMoveToApplicationsBanner: Bool = false
+
+    var onTogglePause: (() -> Void)?
+    var onSetAutoSolar: ((Bool) -> Void)?
+    var onSelectScene: ((GoldenGateScene) -> Void)?
+    var onSelectSpeed: ((Float) -> Void)?
+    var onToggleAutoPause: ((Bool) -> Void)?
+    var onToggleLaunchAtLogin: ((Bool) -> Void)?
+    var onMoveToApplications: (() -> Void)?
+    var onQuit: (() -> Void)?
+
+    init(scenes: [GoldenGateScene], isDE: Bool) {
+        self.scenes = scenes
+        self.isDE = isDE
+    }
+}
+
+struct ControlPanelView: View {
+    @ObservedObject var vm: PanelViewModel
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10)
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Optional "Move to Applications" banner when launched from DMG or Downloads
+            if vm.showMoveToApplicationsBanner {
+                HStack(spacing: 10) {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(vm.isDE ? "Noch nicht im Programme-Ordner" : "Not in Applications folder")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(vm.isDE ? "Für Autostart nach /Applications kopieren" : "Move to /Applications for Login Item support")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(vm.isDE ? "Installieren" : "Install") {
+                        vm.onMoveToApplications?()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(.orange)
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.14)))
+            }
+
+            // Header
+            HStack(spacing: 11) {
+                if let appIcon = NSApp.applicationIconImage {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 38, height: 38)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Golden Gate Live")
+                        .font(.system(size: 14.5, weight: .bold))
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(vm.isPausedState ? Color.orange : Color.green)
+                            .frame(width: 7, height: 7)
+                        Text(vm.statusLine)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Button {
+                    vm.onTogglePause?()
+                } label: {
+                    Image(systemName: vm.manualPause ? "play.fill" : "pause.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(Color.primary.opacity(0.10)))
+                }
+                .buttonStyle(.plain)
+                .help(vm.manualPause ? (vm.isDE ? "Fortsetzen" : "Resume") : (vm.isDE ? "Pausieren" : "Pause"))
+            }
+
+            // Automatic Solar Schedule Card
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Text("\(vm.cityFlag) \(vm.isDE ? "Sonnenstand" : "Sun Sync") · \(vm.cityName)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { vm.autoSolar },
+                        set: { vm.onSetAutoSolar?($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                }
+
+                Text(vm.sunSummary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+
+                if vm.autoSolar {
+                    VStack(spacing: 4) {
+                        ForEach(vm.phases) { ph in
+                            HStack(spacing: 6) {
+                                Text(ph.icon)
+                                    .font(.system(size: 11))
+                                Text(ph.label)
+                                    .font(.system(size: 11, weight: ph.isCurrent ? .semibold : .regular))
+                                Spacer()
+                                Text(ph.timeRange)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(ph.isCurrent ? .primary : .secondary)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(ph.isCurrent ? Color.accentColor.opacity(0.20) : Color.clear)
+                            )
+                        }
+                    }
+                }
+            }
+            .padding(11)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
+            )
+
+            // 2x2 Scene Grid
+            VStack(alignment: .leading, spacing: 7) {
+                Text(vm.isDE ? "4K-Szene" : "4K Scene")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                LazyVGrid(columns: columns, spacing: 9) {
+                    ForEach(vm.scenes) { sc in
+                        let isSelected = (vm.activeSceneID == sc.id)
+                        let isReady = vm.downloadedIDs.contains(sc.id)
+                        let isDownloading = (vm.downloadingID == sc.id)
+
+                        Button {
+                            vm.onSelectScene?(sc)
+                        } label: {
+                            ZStack(alignment: .bottomLeading) {
+                                LinearGradient(
+                                    colors: sc.gradientColors,
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                .frame(height: 62)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Image(systemName: sc.symbol)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                        Spacer()
+                                        if isDownloading {
+                                            Text("\(Int(vm.downloadProgress * 100))%")
+                                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(Capsule().fill(Color.black.opacity(0.45)))
+                                        } else if !isReady {
+                                            Image(systemName: "arrow.down.circle.fill")
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(.white.opacity(0.85))
+                                        } else if isSelected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 13))
+                                                .foregroundStyle(.white)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text(sc.localizedShort)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .shadow(color: .black.opacity(0.35), radius: 2, x: 0, y: 1)
+                                }
+                                .padding(9)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(isSelected ? Color.white : Color.white.opacity(0.14), lineWidth: isSelected ? 2.2 : 1.0)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Wave Speed Segmented Control
+            VStack(alignment: .leading, spacing: 6) {
+                Text(vm.isDE ? "Wellentempo" : "Wave Speed")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                Picker("", selection: Binding(
+                    get: {
+                        if abs(vm.speed - 0.5) < 0.05 { return 0 }
+                        if abs(vm.speed - 1.0) < 0.05 { return 2 }
+                        return 1
+                    },
+                    set: { idx in
+                        let rates: [Float] = [0.5, 0.65, 1.0]
+                        vm.onSelectSpeed?(rates[idx])
+                    }
+                )) {
+                    Text(vm.isDE ? "Sanft 0.5×" : "Gentle 0.5×").tag(0)
+                    Text("Flow 0.65×").tag(1)
+                    Text("1.0×").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            // Toggles
+            VStack(spacing: 8) {
+                HStack {
+                    Label(vm.isDE ? "Auto-Pause (Vollbild & Spiele)" : "Auto-Pause (Fullscreen & Games)", systemImage: "gamecontroller.fill")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { vm.autoPause },
+                        set: { vm.onToggleAutoPause?($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                }
+
+                HStack {
+                    Label(vm.isDE ? "Beim Mac-Start öffnen" : "Launch at Login", systemImage: "power")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { vm.launchAtLogin },
+                        set: { vm.onToggleLaunchAtLogin?($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                }
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(0.05))
+            )
+
+            Divider()
+
+            // Footer
+            HStack {
+                Text("Golden Gate Live v1.1")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button {
+                    vm.onQuit?()
+                } label: {
+                    Text(vm.isDE ? "Beenden" : "Quit")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(15)
+        .frame(width: 336)
+    }
+}
+
+// MARK: - AppKit Desktop Wallpaper Engine & Download Delegate
+
 final class WallpaperWindow: NSWindow {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, URLSessionDownloadDelegate {
     private var isDE: Bool {
         Locale.preferredLanguages.first?.hasPrefix("de") ?? false
     }
 
-    private let scenes: [GoldenGateScene] = [
+    private lazy var scenes: [GoldenGateScene] = [
         GoldenGateScene(
             key: "day",
             id: "6511D2B5-E185-4886-9505-B4004E920D27",
             titleDE: "Golden Gate – Tag",
             titleEN: "Golden Gate – Day",
+            shortDE: "Tag",
+            shortEN: "Day",
+            symbol: "sun.max.fill",
+            gradientColors: [Color(red: 0.16, green: 0.56, blue: 0.90), Color(red: 0.06, green: 0.30, blue: 0.58)],
             remoteURL: "https://sylvan.apple.com/itunes-assets/Aerials116/v4/cb/5b/50/cb5b5035-6701-619f-9065-3d7d0e5fbef4/GG_A_DAY_Bluffs_C35_V25_24comp_HFR_16Mbps.mov"
         ),
         GoldenGateScene(
@@ -204,6 +520,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             id: "4207734D-74FE-4F92-B5E1-6EC8DEE24A15",
             titleDE: "Golden Gate – Sonnenuntergang",
             titleEN: "Golden Gate – Sunset",
+            shortDE: "Sonnenuntergang",
+            shortEN: "Sunset",
+            symbol: "sunset.fill",
+            gradientColors: [Color(red: 0.95, green: 0.52, blue: 0.24), Color(red: 0.58, green: 0.18, blue: 0.28)],
             remoteURL: "https://sylvan.apple.com/itunes-assets/Aerials116/v4/cb/5b/50/cb5b5035-6701-619f-9065-3d7d0e5fbef4/GG_A_SUNSET_MarshallsBeach_c28_v7_24comp_HFR_16Mbps.mov"
         ),
         GoldenGateScene(
@@ -211,6 +531,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             id: "3FD9FD5C-6DC5-4362-9932-4087C942F1C5",
             titleDE: "Golden Gate – Abend",
             titleEN: "Golden Gate – Evening",
+            shortDE: "Abend",
+            shortEN: "Evening",
+            symbol: "moon.haze.fill",
+            gradientColors: [Color(red: 0.34, green: 0.28, blue: 0.65), Color(red: 0.11, green: 0.14, blue: 0.35)],
             remoteURL: "https://sylvan.apple.com/itunes-assets/Aerials116/v4/cb/5b/50/cb5b5035-6701-619f-9065-3d7d0e5fbef4/GG_A_EVENING_TorpedoWharf_C35_v22_24comp_HFR_16Mbps.mov"
         ),
         GoldenGateScene(
@@ -218,11 +542,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             id: "86E89C23-C39B-44C8-A985-E56EEA6456FE",
             titleDE: "Golden Gate – Nacht",
             titleEN: "Golden Gate – Night",
+            shortDE: "Nacht",
+            shortEN: "Night",
+            symbol: "moon.stars.fill",
+            gradientColors: [Color(red: 0.10, green: 0.16, blue: 0.34), Color(red: 0.03, green: 0.05, blue: 0.13)],
             remoteURL: "https://sylvan.apple.com/itunes-assets/Aerials116/v4/cb/5b/50/cb5b5035-6701-619f-9065-3d7d0e5fbef4/GG_A_NIGHT_BatterySpencer_c9_v8_Final01_24comp_HFR_12Mbps.mov"
         )
     ]
 
-    // Gaming / Remote Play bundle IDs that automatically trigger 0% CPU/GPU pause
     private let gameBundleIDs: Set<String> = [
         "com.insideinternet.Asobi",
         "com.playstation.RemotePlay",
@@ -239,15 +566,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentLoadedSceneID: String?
 
     private var statusItem: NSStatusItem!
-    private var statusMenuItem: NSMenuItem!
-    private var sunHeaderItem: NSMenuItem!
-    private var sunDetailItems: [NSMenuItem] = []
-    private var autoSolarItem: NSMenuItem!
-    private var togglePauseItem: NSMenuItem!
-    private var autoPauseItem: NSMenuItem!
-    private var launchAtLoginItem: NSMenuItem!
-    private var sceneItems: [NSMenuItem] = []
-    private var speedItems: [NSMenuItem] = []
+    private let popover = NSPopover()
+    private var viewModel: PanelViewModel!
+    private var outsideClickMonitor: Any?
 
     private var autoSolarEnabled: Bool = {
         if UserDefaults.standard.object(forKey: "autoLuxembourgEnabled") == nil { return true }
@@ -268,8 +589,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var autoPausedReason: String? = nil
     private var monitorTimer: Timer?
     private var solarTimer: Timer?
+
+    private lazy var downloadSession: URLSession = {
+        URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+    }()
     private var downloadTask: URLSessionDownloadTask?
-    private var downloadingSceneID: String?
+    private var downloadingScene: GoldenGateScene?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let bundleID = Bundle.main.bundleIdentifier {
@@ -285,7 +610,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         queuePlayer.isMuted = true
         queuePlayer.preventsDisplaySleepDuringVideoPlayback = false
 
-        setupMenuBar()
+        setupPopoverAndMenuBar()
         rebuildWindows()
         syncSceneWithMode()
         setupObservers()
@@ -299,16 +624,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         evaluatePlaybackState()
     }
 
-    private func targetScene() -> (scene: GoldenGateScene, schedule: SolarSchedule) {
-        let sched = SolarSchedule.compute()
-        if autoSolarEnabled, let sc = scenes.first(where: { $0.key == sched.activeSceneKey }) {
-            return (sc, sched)
-        }
-        let manual = scenes.first(where: { $0.id == manualSceneID }) ?? scenes[1]
-        return (manual, sched)
+    private func isInstalledInApplicationsFolder() -> Bool {
+        let bundlePath = Bundle.main.bundlePath
+        let homeApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+        return bundlePath.hasPrefix("/Applications/") || bundlePath.hasPrefix(homeApps + "/")
     }
 
-    private func setupMenuBar() {
+    private func setupPopoverAndMenuBar() {
+        viewModel = PanelViewModel(scenes: scenes, isDE: isDE)
+        viewModel.autoSolar = autoSolarEnabled
+        viewModel.speed = playbackRate
+        viewModel.autoPause = autoPauseEnabled
+        viewModel.showMoveToApplicationsBanner = !isInstalledInApplicationsFolder()
+
+        if isInstalledInApplicationsFolder(), SMAppService.mainApp.status != .enabled {
+            try? SMAppService.mainApp.register()
+        }
+        viewModel.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+
+        viewModel.onTogglePause = { [weak self] in
+            guard let self = self else { return }
+            self.manualPause.toggle()
+            self.evaluatePlaybackState(forcePlayUpdate: true)
+        }
+        viewModel.onSetAutoSolar = { [weak self] enabled in
+            guard let self = self else { return }
+            self.autoSolarEnabled = enabled
+            UserDefaults.standard.set(enabled, forKey: "autoLuxembourgEnabled")
+            if !enabled {
+                let (current, _) = self.targetScene()
+                self.manualSceneID = current.id
+                UserDefaults.standard.set(self.manualSceneID, forKey: "selectedSceneID")
+            }
+            self.syncSceneWithMode()
+            self.evaluatePlaybackState(forcePlayUpdate: true)
+        }
+        viewModel.onSelectScene = { [weak self] scene in
+            guard let self = self else { return }
+            self.autoSolarEnabled = false
+            self.manualSceneID = scene.id
+            UserDefaults.standard.set(false, forKey: "autoLuxembourgEnabled")
+            UserDefaults.standard.set(scene.id, forKey: "selectedSceneID")
+            self.syncSceneWithMode()
+            self.evaluatePlaybackState(forcePlayUpdate: true)
+        }
+        viewModel.onSelectSpeed = { [weak self] rate in
+            guard let self = self else { return }
+            self.playbackRate = rate
+            UserDefaults.standard.set(rate, forKey: "playbackRate")
+            self.viewModel.speed = rate
+            self.evaluatePlaybackState(forcePlayUpdate: true)
+        }
+        viewModel.onToggleAutoPause = { [weak self] enabled in
+            guard let self = self else { return }
+            self.autoPauseEnabled = enabled
+            UserDefaults.standard.set(enabled, forKey: "autoPauseEnabled")
+            self.viewModel.autoPause = enabled
+            self.evaluatePlaybackState(forcePlayUpdate: true)
+        }
+        viewModel.onToggleLaunchAtLogin = { [weak self] enabled in
+            guard let self = self else { return }
+            if enabled {
+                try? SMAppService.mainApp.register()
+            } else {
+                try? SMAppService.mainApp.unregister()
+            }
+            self.viewModel.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        }
+        viewModel.onMoveToApplications = { [weak self] in
+            self?.moveAppToApplicationsFolder()
+        }
+        viewModel.onQuit = {
+            NSApp.terminate(nil)
+        }
+
+        popover.behavior = .transient
+        popover.animates = true
+        popover.contentViewController = NSHostingController(rootView: ControlPanelView(vm: viewModel))
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
             if let img = NSImage(systemSymbolName: "water.waves", accessibilityDescription: "Golden Gate Live") {
@@ -317,114 +710,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 btn.title = "🌊"
             }
+            btn.target = self
+            btn.action = #selector(togglePopover(_:))
         }
+        syncViewModel()
+    }
 
-        let loc = SolarLocation.detectCurrent()
-        let menu = NSMenu()
-        statusMenuItem = NSMenuItem(title: "Golden Gate Live", action: nil, keyEquivalent: "")
-        statusMenuItem.isEnabled = false
-        menu.addItem(statusMenuItem)
-
-        togglePauseItem = NSMenuItem(
-            title: isDE ? "Animation pausieren" : "Pause Animation",
-            action: #selector(toggleManualPause),
-            keyEquivalent: "p"
-        )
-        togglePauseItem.target = self
-        menu.addItem(togglePauseItem)
-        menu.addItem(.separator())
-
-        let autoTitle = isDE
-            ? "\(loc.flag) Automatisch nach Sonnenstand (\(loc.cityName))"
-            : "\(loc.flag) Automatic by Sun Position (\(loc.cityName))"
-        autoSolarItem = NSMenuItem(title: autoTitle, action: #selector(enableAutoSolar), keyEquivalent: "")
-        autoSolarItem.target = self
-        autoSolarItem.state = autoSolarEnabled ? .on : .off
-        menu.addItem(autoSolarItem)
-
-        sunHeaderItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        sunHeaderItem.isEnabled = false
-        menu.addItem(sunHeaderItem)
-
-        for _ in 0..<5 {
-            let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            sunDetailItems.append(item)
-            menu.addItem(item)
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        if popover.isShown {
+            closePopover()
+        } else if let btn = statusItem.button {
+            syncViewModel()
+            NSApp.activate(ignoringOtherApps: true)
+            popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                self?.closePopover()
+            }
         }
+    }
 
-        menu.addItem(.separator())
-        let sceneHeader = NSMenuItem(
-            title: isDE ? "Szene manuell wählen" : "Select Scene Manually",
-            action: nil,
-            keyEquivalent: ""
-        )
-        sceneHeader.isEnabled = false
-        menu.addItem(sceneHeader)
-
-        for (idx, sc) in scenes.enumerated() {
-            let item = NSMenuItem(title: sc.localizedTitle, action: #selector(selectScene(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = idx
-            sceneItems.append(item)
-            menu.addItem(item)
+    private func closePopover() {
+        popover.performClose(nil)
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
         }
+    }
 
-        menu.addItem(.separator())
-        let speedHeader = NSMenuItem(
-            title: isDE ? "Wellentempo" : "Wave Speed",
-            action: nil,
-            keyEquivalent: ""
-        )
-        speedHeader.isEnabled = false
-        menu.addItem(speedHeader)
-
-        let speeds: [(String, Float)] = isDE
-            ? [("Sanft & ruhig (0.5×)", 0.5), ("Apple-Flow (0.65×)", 0.65), ("Original (1.0×)", 1.0)]
-            : [("Gentle (0.5×)", 0.5), ("Apple Flow (0.65×)", 0.65), ("Original (1.0×)", 1.0)]
-        for (idx, sp) in speeds.enumerated() {
-            let item = NSMenuItem(title: sp.0, action: #selector(selectSpeed(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = idx
-            item.representedObject = NSNumber(value: sp.1)
-            item.state = abs(playbackRate - sp.1) < 0.05 ? .on : .off
-            speedItems.append(item)
-            menu.addItem(item)
+    private func moveAppToApplicationsFolder() {
+        let fm = FileManager.default
+        let srcURL = Bundle.main.bundleURL
+        let destURL = URL(fileURLWithPath: "/Applications/Golden Gate Live.app")
+        do {
+            if fm.fileExists(atPath: destURL.path) {
+                try fm.removeItem(at: destURL)
+            }
+            try fm.copyItem(at: srcURL, to: destURL)
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: destURL, configuration: config) { _, _ in
+                DispatchQueue.main.async {
+                    NSApp.terminate(nil)
+                }
+            }
+        } catch {
+            // Fallback to ~/Applications if user lacks write access to /Applications
+            let userApps = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Golden Gate Live.app")
+            try? fm.createDirectory(at: userApps.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.removeItem(at: userApps)
+            if (try? fm.copyItem(at: srcURL, to: userApps)) != nil {
+                let config = NSWorkspace.OpenConfiguration()
+                config.createsNewApplicationInstance = true
+                NSWorkspace.shared.openApplication(at: userApps, configuration: config) { _, _ in
+                    DispatchQueue.main.async {
+                        NSApp.terminate(nil)
+                    }
+                }
+            }
         }
+    }
 
-        menu.addItem(.separator())
-        autoPauseItem = NSMenuItem(
-            title: isDE ? "Auto-Pause bei Spielen & Vollbild" : "Auto-Pause on Games & Fullscreen",
-            action: #selector(toggleAutoPause),
-            keyEquivalent: ""
-        )
-        autoPauseItem.target = self
-        autoPauseItem.state = autoPauseEnabled ? .on : .off
-        menu.addItem(autoPauseItem)
-
-        if SMAppService.mainApp.status != .enabled {
-            try? SMAppService.mainApp.register()
+    private func targetScene() -> (scene: GoldenGateScene, schedule: SolarSchedule) {
+        let sched = SolarSchedule.compute()
+        if autoSolarEnabled, let sc = scenes.first(where: { $0.key == sched.activeSceneKey }) {
+            return (sc, sched)
         }
-        launchAtLoginItem = NSMenuItem(
-            title: isDE ? "Beim Mac-Start automatisch starten" : "Launch at Login",
-            action: #selector(toggleLaunchAtLogin),
-            keyEquivalent: ""
-        )
-        launchAtLoginItem.target = self
-        launchAtLoginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
-        menu.addItem(launchAtLoginItem)
-
-        menu.addItem(.separator())
-        let quitItem = NSMenuItem(
-            title: isDE ? "Golden Gate Live beenden" : "Quit Golden Gate Live",
-            action: #selector(quitApp),
-            keyEquivalent: "q"
-        )
-        quitItem.target = self
-        menu.addItem(quitItem)
-
-        statusItem.menu = menu
-        refreshMenuLabels()
+        let manual = scenes.first(where: { $0.id == manualSceneID }) ?? scenes[1]
+        return (manual, sched)
     }
 
     private func rebuildWindows() {
@@ -469,7 +822,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func syncSceneWithMode() {
         let (scene, _) = targetScene()
-        refreshMenuLabels()
+        syncViewModel()
 
         if currentLoadedSceneID == scene.id {
             return
@@ -479,7 +832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let hadPrevious = (currentLoadedSceneID != nil)
             currentLoadedSceneID = scene.id
             startLooping(url: localURL, crossfade: hadPrevious)
-            refreshMenuLabels()
+            syncViewModel()
         } else {
             if currentLoadedSceneID == nil,
                let fallback = scenes.first(where: { $0.existingFileURL != nil }),
@@ -487,8 +840,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 currentLoadedSceneID = fallback.id
                 startLooping(url: fbURL, crossfade: false)
             }
-            if downloadingSceneID != scene.id {
-                downloadScene(scene)
+            if downloadingScene?.id != scene.id {
+                startDownload(scene)
             }
         }
     }
@@ -515,85 +868,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         evaluatePlaybackState(forcePlayUpdate: true)
     }
 
-    private func downloadScene(_ scene: GoldenGateScene) {
+    private func startDownload(_ scene: GoldenGateScene) {
         guard let url = URL(string: scene.remoteURL) else { return }
         downloadTask?.cancel()
-        downloadingSceneID = scene.id
-        statusMenuItem.title = isDE
-            ? "Lade \(scene.localizedTitle) (Apple 4K)…"
-            : "Downloading \(scene.localizedTitle) (Apple 4K)…"
+        downloadingScene = scene
+        viewModel.downloadingID = scene.id
+        viewModel.downloadProgress = 0.0
+        viewModel.statusLine = isDE ? "Lade \(scene.localizedShort) (4K)…" : "Downloading \(scene.localizedShort) (4K)…"
 
-        let task = URLSession.shared.downloadTask(with: url) { [weak self] tempURL, _, err in
-            guard let self = self else { return }
-            guard let tempURL = tempURL, err == nil else {
-                DispatchQueue.main.async {
-                    self.downloadingSceneID = nil
-                    self.statusMenuItem.title = self.isDE
-                        ? "Download fehlgeschlagen – prüfe WLAN"
-                        : "Download failed – check network"
-                }
-                return
-            }
-            let dest = scene.localAppCachePath
-            do {
-                try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
-                }
-                try FileManager.default.moveItem(at: tempURL, to: dest)
-                DispatchQueue.main.async {
-                    self.downloadingSceneID = nil
-                    self.syncSceneWithMode()
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.downloadingSceneID = nil
-                }
-            }
-        }
+        let task = downloadSession.downloadTask(with: url)
         downloadTask = task
         task.resume()
     }
 
-    private func refreshMenuLabels() {
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        viewModel.downloadProgress = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let scene = downloadingScene else { return }
+        let dest = scene.localAppCachePath
+        do {
+            try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.moveItem(at: location, to: dest)
+        } catch {}
+        downloadingScene = nil
+        viewModel.downloadingID = nil
+        syncSceneWithMode()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if error != nil {
+            downloadingScene = nil
+            viewModel.downloadingID = nil
+            syncViewModel()
+        }
+    }
+
+    private func syncViewModel() {
         let (activeTarget, sched) = targetScene()
         let loc = sched.location
-        autoSolarItem.title = isDE
-            ? "\(loc.flag) Automatisch nach Sonnenstand (\(loc.cityName))"
-            : "\(loc.flag) Automatic by Sun Position (\(loc.cityName))"
-        autoSolarItem.state = autoSolarEnabled ? .on : .off
+
+        viewModel.autoSolar = autoSolarEnabled
+        viewModel.activeSceneID = activeTarget.id
+        viewModel.downloadedIDs = Set(scenes.filter { $0.existingFileURL != nil }.map { $0.id })
+        viewModel.speed = playbackRate
+        viewModel.autoPause = autoPauseEnabled
+        viewModel.manualPause = manualPause
+        viewModel.cityFlag = loc.flag
+        viewModel.cityName = loc.cityName
 
         let sr = SolarSchedule.formatTime(sched.sunriseMinutes)
         let ss = SolarSchedule.formatTime(sched.sunsetMinutes)
-        sunHeaderItem.title = isDE
-            ? "Heute in \(loc.cityName) (☀️ \(sr) · 🌇 \(ss)):"
-            : "Today in \(loc.cityName) (☀️ \(sr) · 🌇 \(ss)):"
+        viewModel.sunSummary = isDE
+            ? "Heute: Sonnenaufgang \(sr) · Sonnenuntergang \(ss)"
+            : "Today: Sunrise \(sr) · Sunset \(ss)"
 
         let fmt = SolarSchedule.formatTime
-        let rows: [String] = isDE ? [
-            "   🌅 Morgenrot: \(fmt(sched.dawnStart)) – \(fmt(sched.dayStart))",
-            "   ☀️ Tag: \(fmt(sched.dayStart)) – \(fmt(sched.sunsetStart))",
-            "   🌇 Sonnenuntergang: \(fmt(sched.sunsetStart)) – \(fmt(sched.eveningStart))",
-            "   🌆 Abend: \(fmt(sched.eveningStart)) – \(fmt(sched.nightStart))",
-            "   🌙 Nacht: \(fmt(sched.nightStart)) – \(fmt(sched.dawnStart))"
-        ] : [
-            "   🌅 Dawn: \(fmt(sched.dawnStart)) – \(fmt(sched.dayStart))",
-            "   ☀️ Day: \(fmt(sched.dayStart)) – \(fmt(sched.sunsetStart))",
-            "   🌇 Sunset: \(fmt(sched.sunsetStart)) – \(fmt(sched.eveningStart))",
-            "   🌆 Evening: \(fmt(sched.eveningStart)) – \(fmt(sched.nightStart))",
-            "   🌙 Night: \(fmt(sched.nightStart)) – \(fmt(sched.dawnStart))"
+        let labels = isDE
+            ? ["Morgenrot", "Tag", "Sonnenuntergang", "Abend", "Nacht"]
+            : ["Dawn", "Day", "Sunset", "Evening", "Night"]
+        let icons = ["🌅", "☀️", "🌇", "🌆", "🌙"]
+        let ranges = [
+            "\(fmt(sched.dawnStart)) – \(fmt(sched.dayStart))",
+            "\(fmt(sched.dayStart)) – \(fmt(sched.sunsetStart))",
+            "\(fmt(sched.sunsetStart)) – \(fmt(sched.eveningStart))",
+            "\(fmt(sched.eveningStart)) – \(fmt(sched.nightStart))",
+            "\(fmt(sched.nightStart)) – \(fmt(sched.dawnStart))"
         ]
-        let nowMarker = isDE ? "  ← jetzt" : "  ← now"
-        for (i, row) in rows.enumerated() where i < sunDetailItems.count {
-            let suffix = (autoSolarEnabled && sched.phaseIndex == i) ? nowMarker : ""
-            sunDetailItems[i].title = row + suffix
-        }
-
-        let dlHint = isDE ? " (4K laden)" : " (Download 4K)"
-        for (idx, sc) in scenes.enumerated() where idx < sceneItems.count {
-            let suffix = sc.existingFileURL != nil ? "" : dlHint
-            sceneItems[idx].title = sc.localizedTitle + suffix
-            sceneItems[idx].state = (!autoSolarEnabled && sc.id == activeTarget.id) ? .on : .off
+        viewModel.phases = (0..<5).map { idx in
+            SolarPhaseRow(
+                id: idx,
+                icon: icons[idx],
+                label: labels[idx],
+                timeRange: ranges[idx],
+                isCurrent: sched.phaseIndex == idx
+            )
         }
     }
 
@@ -636,15 +990,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for app in NSWorkspace.shared.runningApplications {
             if let bid = app.bundleIdentifier, gameBundleIDs.contains(bid) {
                 let name = app.localizedName ?? "Game"
-                return isDE
-                    ? "Pausiert (\(name) aktiv – 0 % Last)"
-                    : "Paused (\(name) active – 0% load)"
+                return isDE ? "Pausiert (\(name) – 0 % Last)" : "Paused (\(name) – 0% load)"
             }
         }
         if isMainScreenFullyCovered() {
-            return isDE
-                ? "Pausiert (Vollbild aktiv – 0 % Last)"
-                : "Paused (Fullscreen active – 0% load)"
+            return isDE ? "Pausiert (Vollbild – 0 % Last)" : "Paused (Fullscreen – 0% load)"
         }
         return nil
     }
@@ -682,90 +1032,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func evaluatePlaybackState(forcePlayUpdate: Bool = false) {
+        viewModel.manualPause = manualPause
+
         if displaySleeping {
             if queuePlayer.rate != 0 { queuePlayer.pause() }
-            statusMenuItem.title = isDE ? "Pausiert (Display schläft)" : "Paused (Display sleeping)"
+            viewModel.isPausedState = true
+            viewModel.statusLine = isDE ? "Display im Ruhezustand" : "Display sleeping"
             return
         }
         if manualPause {
             if queuePlayer.rate != 0 { queuePlayer.pause() }
-            statusMenuItem.title = isDE ? "Golden Gate Live: Pausiert" : "Golden Gate Live: Paused"
-            togglePauseItem.title = isDE ? "Animation fortsetzen" : "Resume Animation"
+            viewModel.isPausedState = true
+            viewModel.statusLine = isDE ? "Manuell pausiert" : "Manually paused"
             return
         }
-        togglePauseItem.title = isDE ? "Animation pausieren" : "Pause Animation"
 
         if let reason = detectAutoPauseReason() {
             autoPausedReason = reason
             if queuePlayer.rate != 0 { queuePlayer.pause() }
-            statusMenuItem.title = reason
+            viewModel.isPausedState = true
+            viewModel.statusLine = reason
         } else {
             let wasPaused = (autoPausedReason != nil) || (queuePlayer.rate == 0)
             autoPausedReason = nil
+            viewModel.isPausedState = false
             if wasPaused || forcePlayUpdate || abs(queuePlayer.rate - playbackRate) > 0.01 {
                 queuePlayer.playImmediately(atRate: playbackRate)
             }
-            if downloadingSceneID == nil {
+            if downloadingScene == nil {
                 let (scene, sched) = targetScene()
-                let modeTag = autoSolarEnabled ? " (\(sched.location.flag) Auto)" : ""
-                let prefix = isDE ? "Aktiv" : "Active"
-                statusMenuItem.title = "\(prefix): \(scene.localizedTitle)\(modeTag)"
+                let tag = autoSolarEnabled ? " · \(sched.location.flag) Auto" : ""
+                viewModel.statusLine = "\(scene.localizedShort)\(tag)"
             }
         }
-    }
-
-    @objc private func enableAutoSolar() {
-        autoSolarEnabled = true
-        UserDefaults.standard.set(true, forKey: "autoLuxembourgEnabled")
-        syncSceneWithMode()
-        evaluatePlaybackState(forcePlayUpdate: true)
-    }
-
-    @objc private func toggleManualPause() {
-        manualPause.toggle()
-        evaluatePlaybackState(forcePlayUpdate: true)
-    }
-
-    @objc private func selectScene(_ sender: NSMenuItem) {
-        guard sender.tag >= 0 && sender.tag < scenes.count else { return }
-        autoSolarEnabled = false
-        UserDefaults.standard.set(false, forKey: "autoLuxembourgEnabled")
-        manualSceneID = scenes[sender.tag].id
-        UserDefaults.standard.set(manualSceneID, forKey: "selectedSceneID")
-        syncSceneWithMode()
-        evaluatePlaybackState(forcePlayUpdate: true)
-    }
-
-    @objc private func selectSpeed(_ sender: NSMenuItem) {
-        guard let num = sender.representedObject as? NSNumber else { return }
-        playbackRate = num.floatValue
-        UserDefaults.standard.set(playbackRate, forKey: "playbackRate")
-        for item in speedItems {
-            if let n = item.representedObject as? NSNumber {
-                item.state = abs(n.floatValue - playbackRate) < 0.05 ? .on : .off
-            }
-        }
-        evaluatePlaybackState(forcePlayUpdate: true)
-    }
-
-    @objc private func toggleAutoPause() {
-        autoPauseEnabled.toggle()
-        UserDefaults.standard.set(autoPauseEnabled, forKey: "autoPauseEnabled")
-        autoPauseItem.state = autoPauseEnabled ? .on : .off
-        evaluatePlaybackState(forcePlayUpdate: true)
-    }
-
-    @objc private func toggleLaunchAtLogin() {
-        if SMAppService.mainApp.status == .enabled {
-            try? SMAppService.mainApp.unregister()
-        } else {
-            try? SMAppService.mainApp.register()
-        }
-        launchAtLoginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
-    }
-
-    @objc private func quitApp() {
-        NSApp.terminate(nil)
     }
 }
 
